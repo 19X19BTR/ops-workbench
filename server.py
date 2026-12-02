@@ -230,7 +230,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _view(self, key: str) -> None:
         try:
-            return self._json(read_source(self.config, key))
+            reader = getattr(self, "read_view", read_source)
+            return self._json(reader(self.config, key))
         except FileNotFoundError:
             return self._json({"error": "源文件缺失，请在文件生成完成后刷新"}, 404)
         except Exception as exc:                    # 读取失败要给出可操作的信息
@@ -259,6 +260,8 @@ def main(argv=None) -> int:
                         help="配置文件路径，默认 config/config.json")
     parser.add_argument("--port", type=int, default=None, help="端口，默认取配置里的 port 或 8765")
     parser.add_argument("--verbose", action="store_true", help="打印每条访问日志")
+    parser.add_argument("--source", choices=["excel", "sql"], default="excel",
+                        help="数据源：excel（默认，直接读工作簿）或 sql（读 sql/workbench.db）")
     args = parser.parse_args(argv)
 
     config_path = Path(args.config)
@@ -274,7 +277,14 @@ def main(argv=None) -> int:
         print(f"✗ 配置有问题：{exc}", file=sys.stderr)
         return 1
 
-    handler = type("BoundHandler", (Handler,), {"config": config, "verbose": args.verbose})
+    reader = read_source
+    if args.source == "sql":
+        from datasource_sql import read_source_sql
+        reader = read_source_sql
+        print("数据源：SQLite（sql/workbench.db）")
+
+    handler = type("BoundHandler", (Handler,),
+                   {"config": config, "verbose": args.verbose, "read_view": staticmethod(reader)})
     port = args.port or int(config.get("port", 8765))
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     print(f"运营数据工作台：http://127.0.0.1:{server.server_port}/")

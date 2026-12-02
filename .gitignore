@@ -9,3 +9,11 @@ config/config.json
 image_cache/
 # 演示数据可重新生成，但保留便于直接跑
 !demo/*.xlsx
+
+# SQLite 落库产物（由 sql/etl_to_sqlite.py 生成，不提交二进制）
+*.db
+*.db-journal
+# 运行产物
+logs/
+sql/daily_report.md
+sql/quality_report.md

@@ -144,3 +144,90 @@ ops-workbench/
 ## License
 
 MIT
+
+---
+
+## SQL 版：数据层怎么做完整
+
+Excel 直读适合小数据量，但一旦要"定时出报表 + 多人查口径 + 做数据质量检查"，就该落库。
+这一版把数据做成三层，代码在 `sql/` 和 `datasource_sql.py`：
+
+```
+原始层 raw_*      ← Excel 白名单字段原样进库（全部 TEXT，不做加工）
+   ↓
+建模层 dim_/fact_ ← 按业务粒度拆表：商品维表、库存事实、订单明细、直播场次
+   ↓
+应用层 v_*        ← 给页面用的视图，字段名和 Excel 完全一致，前端不用改
+```
+
+### 四张建模表
+
+| 表 | 粒度 | 说明 |
+|---|---|---|
+| `dim_sku` | 一行一个 SKU | 商品名、成本价、规格、图片 |
+| `fact_stock` | 一行一个 SKU×仓库 | 实际库存、订单占有、可用数 |
+| `fact_order_item` | **一行一个子订单** | 最小成交粒度；金额用 `REAL` 保留两位 |
+| `fact_live` | 一行一场直播 | 消耗、GMV、ROI、GPM、观看人数 |
+
+**为什么订单要拆到子订单粒度**：一笔主订单可能买多个 SKU，按主订单存会把商品维度压扁，
+后面想按 SKU 算退货率就算不出来。
+
+**为什么 `fact_order_item` 故意不加外键**：
+订单可能引用已下架或还没建档的 SKU，硬加外键会让整批导入失败。
+改成允许存在、用 `LEFT JOIN` 查缺失 —— 导入不挂，还顺带做了数据质量检查。
+（第一次就是被这个外键坑到导入失败，见下面"踩坑记录"。）
+
+### 三个命令跑完整流程
+
+```bash
+cd sql
+python3 etl_to_sqlite.py     # Excel 落库（建模层 + 原始层）
+python3 quality_check.py     # 六项数据质量检查 → quality_report.md
+python3 report.py            # 经营日报 → 终端 / Markdown / CSV
+```
+
+或者一键：
+
+```bash
+python3 pipeline.py          # 落库 → 质检 → 日报
+python3 pipeline.py --serve  # 跑完直接起网页（SQL 数据源）
+```
+
+### 网页切 SQL 数据源
+
+```bash
+python3 server.py --source sql --config config/config.example.json
+```
+
+`datasource_sql.py` 返回的结构和 Excel 版完全一致，所以前端一行都不用改。
+
+### 数据质量检查（六项）
+
+| 维度 | 检查项 |
+|---|---|
+| 唯一性 | 订单主键重复 |
+| 完整性 | 订单时间缺失 / 订单金额缺失 |
+| 一致性 | 订单引用了商品维表里没有的 SKU |
+| 准确性 | 库存可用数为负 / 成交金额为负或为零 |
+
+实测在 demo 数据上跑出两个真问题：**60 条订单引用了维表缺失的 SKU**、**7 条成交金额为零或负**。
+
+### 测试
+
+```bash
+python3 -m pytest tests/ -q      # 39 passed
+```
+
+覆盖：表与视图是否建对、视图行数与原始层是否一致、视图字段是否等于白名单、
+订单主键唯一、日 GMV 是否等于成交金额之和、客单价公式、退货率边界、
+窗口函数是否一 SKU 一行、SQL 数据源与 Excel 数据源结构一致、质检与日报能否跑通。
+
+### 踩坑记录
+
+1. **外键把导入搞挂了**：给 `fact_order_item.sku_code` 加外键指向 `dim_sku`，
+   结果 demo 里订单引用了 SKU0000~0002，商品表里没有，`IntegrityError` 全批失败。
+   后来去掉外键，改 `LEFT JOIN` 查缺失。
+2. **视图建表顺序**：`PRAGMA foreign_keys=ON` 时先 DROP 父表会失败，
+   建表脚本里改成先关外键检查。
+3. **中文列名**：原始层直接用中文列名（和 Excel 一致），建模层用英文列名（工程习惯），
+   应用层再 alias 回中文 —— 三层各用各的，职责清楚。
