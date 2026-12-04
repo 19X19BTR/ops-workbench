@@ -1,0 +1,25 @@
+# 不走 Docker 时的 systemd 单元（客户内网只给一台虚机、不装容器的场合）
+[Unit]
+Description=运营数据工作台（只读数据服务）
+Documentation=https://github.com/19X19BTR/ops-workbench
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=workbench
+Group=workbench
+WorkingDirectory=/opt/ops-workbench
+EnvironmentFile=/etc/ops-workbench/env
+ExecStart=/opt/ops-workbench/.venv/bin/python server.py --config config/config.json
+Restart=on-failure
+RestartSec=3
+# 数据文件只读挂载，进程只能写审计目录
+ReadWritePaths=/var/log/ops-workbench
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

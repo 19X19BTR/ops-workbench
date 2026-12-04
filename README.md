@@ -105,13 +105,34 @@ python server.py                         # 终端会打印地址
 ## 测试
 
 ```bash
-python -m unittest discover -s tests -t .   # 服务端 26 项
+python -m pytest -q                         # 67 项，全绿
 node tests/classify.test.cjs                # 分类逻辑 24 项
 ```
 
 服务端测试覆盖：配置校验（缺 views / 未知视图 / 空白名单）、字段白名单过滤（成本价/手机号/内部备注不外发）、图片三态、**防脏读**、403 边界（错误 Host、跨站 Origin、非 JSON 的 POST）、404、响应头。
 
+企业化能力的用例单独一组（`tests/test_enterprise.py`，28 项）：令牌签发/验签/篡改/过期/越权、审计写入与读取与清理、指标分桶单调性、探针在数据缺失时必须 not-ready、限流补满恢复、环境变量覆盖与非法端口。
+
 分类测试用 `vm` 把页面脚本跑起来，不依赖浏览器，改词库后重启测试就能验证规则。
+
+
+## 企业化改造：从「本机能跑」到「公司能用」
+
+最初这只是一个绑死 `127.0.0.1` 的本地只读服务。真正放进一家 200 人公司之后，问题都不在页面上：
+
+| 现实问题 | 做法 | 代码 |
+|---|---|---|
+| 业务方要在家看数，又不能把整库放出去 | 按人签发**限时令牌**，绑定角色（viewer/analyst/admin）与视图范围，到期自动失效；换密钥即全员失效 | [`workbench/auth.py`](workbench/auth.py)、[`bin/issue-token.py`](bin/issue-token.py) |
+| 出了泄漏要能回答「谁看了哪张表」 | **审计日志**：时间/账号/角色/动作/视图/行数/IP/状态码，JSONL 按天轮转，保留 90 天；写失败不影响业务 | [`workbench/audit.py`](workbench/audit.py) |
+| 早上九点有人喊「打不开了」 | `/healthz` 判存活（给 systemd）、`/readyz` 判就绪（给 nginx，数据没导出就 503）、`/metrics` 给 Prometheus | [`workbench/health.py`](workbench/health.py)、[`workbench/metrics.py`](workbench/metrics.py) |
+| 一个脚本把机器拖死 | 按 IP 的**令牌桶限流**，429 + `Retry-After`；探针与指标不受限流影响 | [`workbench/security.py`](workbench/security.py) |
+| 客户环境和本机永远不一样 | 敏感项只认环境变量（`WORKBENCH_*` 白名单覆盖），启动打印**脱敏摘要**，不泄露密钥 | [`workbench/settings.py`](workbench/settings.py) |
+| 换台机器就装不上 | Docker / compose / systemd 三套部署资产；镜像非 root、多阶段构建、带 HEALTHCHECK | [`deploy/`](deploy/) |
+| 没人敢改这份代码 | GitHub Actions：3.11/3.12 双版本、ruff、覆盖率门槛、镜像构建 + 容器健康检查 | [`.github/workflows/ci.yml`](.github/workflows/ci.yml) |
+
+**没有设置 `WORKBENCH_SECRET` 时，服务行为与旧版完全一致**（本机匿名只读）——升级不改任何启动方式。
+
+配套文档：[场景设定](docs/SCENARIO.md) · [架构与设计取舍](docs/ARCHITECTURE.md) · [运维手册](docs/RUNBOOK.md) · [API](docs/API.md) · [ADR-0001 令牌选型](docs/adr/0001-token-auth.md)
 
 ## 和"BI 工具"的区别
 
@@ -121,11 +142,12 @@ node tests/classify.test.cjs                # 分类逻辑 24 项
 
 ## 已知限制
 
-1. 仅本机使用（`127.0.0.1`），没有登录体系——设计如此，不要暴露到公网
-2. 单进程 + `openpyxl` 读整表，几十 MB 的表首次读取要几秒
-3. 「在访达里定位文件」是 macOS 实现，其他平台返回 `platform` 字段供前端提示
-4. 分类词库需要业务自己维护，代码不联网、不猜矿物成分
-5. 只支持 `.xlsx`（老式 `.xls` 需先转格式）
+1. 默认仅本机（`127.0.0.1`）、无令牌；需要内网多人用时设 `WORKBENCH_SECRET` 并走 nginx 反代（见 [RUNBOOK](docs/RUNBOOK.md)）
+2. 令牌无吊销列表：撤销单人只能换密钥（连带全员失效），取舍见 [ADR-0001](docs/adr/0001-token-auth.md)
+3. 单进程 + `openpyxl` 读整表，几十 MB 的表首次读取要几秒
+4. 「在访达里定位文件」是 macOS 实现，其他平台返回 `platform` 字段供前端提示
+5. 分类词库需要业务自己维护，代码不联网、不猜矿物成分
+6. 只支持 `.xlsx`（老式 `.xls` 需先转格式）
 
 ## 目录
 
@@ -138,7 +160,11 @@ ops-workbench/
 ├── config/knowledge.shared.json  # 授权去敏的分类词库
 ├── docs/screenshots/         # 界面截图（真实渲染，非示意图）
 ├── start.command / start.bat # 双击启动（macOS/Linux、Windows）
-└── tests/                    # 服务端 + 分类逻辑测试
+├── workbench/{auth,audit,metrics,health,security,settings}.py  # 运行时：令牌/审计/指标/探针/安全/配置
+├── bin/issue-token.py        # 运维：签发访问令牌
+├── deploy/                   # Dockerfile / compose / nginx.conf / systemd unit
+├── docs/                     # 场景、架构、运维手册、API、ADR
+└── tests/                    # 服务端 + 企业化能力 + 分类逻辑测试
 ```
 
 ## License

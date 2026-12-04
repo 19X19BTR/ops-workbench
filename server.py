@@ -17,8 +17,20 @@ import json
 import re
 import subprocess
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+try:                                     # 允许当脚本直跑，也允许当包导入
+    from workbench import audit as audit_mod
+    from workbench import auth, health, security, settings as settings_mod
+    from workbench.metrics import METRICS
+except ImportError:                      # pragma: no cover - 直跑脚本时的兜底
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from workbench import audit as audit_mod
+    from workbench import auth, health, security, settings as settings_mod
+    from workbench.metrics import METRICS
 
 import openpyxl
 from PIL import Image
@@ -155,15 +167,35 @@ class Handler(BaseHTTPRequestHandler):
     config: dict = {}
     server_version = "ops-workbench/1.0"
     verbose: bool = False        # 测试与默认运行时安静，排障时加 --verbose
+    settings: object = None      # settings.Settings
+    audit: object = None         # audit.AuditLog
+    limiter: object = None       # security.RateLimiter
+    started_at: float = 0.0
+    _status: int = 200
+    _route: str = "other"
 
     def log_message(self, fmt, *args):      # noqa: A003
         if self.verbose:
             super().log_message(fmt, *args)
 
     # ---------- 安全校验 ----------
+    def _client_ip(self) -> str:
+        if getattr(self.settings, "trust_proxy", False):
+            forwarded = self.headers.get("X-Forwarded-For", "")
+            if forwarded:
+                return forwarded.split(",")[0].strip()
+        return self.client_address[0] if self.client_address else ""
+
     def _same_origin(self) -> bool:
-        host = self.headers.get("Host", "")
         expected = f"127.0.0.1:{self.server.server_port}"
+        if getattr(self.settings, "trust_proxy", False):
+            # 反代场景：Host / Origin 由 nginx 传递，改成校验 X-Forwarded-Host 是否同一个
+            forwarded_host = self.headers.get("X-Forwarded-Host", "")
+            origin = self.headers.get("Origin")
+            if origin:
+                return bool(forwarded_host) and origin.endswith(forwarded_host)
+            return True
+        host = self.headers.get("Host", "")
         if host != expected:
             return False
         origin = self.headers.get("Origin")
@@ -171,11 +203,40 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return self.headers.get("Sec-Fetch-Site") in (None, "same-origin", "none")
 
-    def _send(self, status: int, data: bytes, content_type: str) -> None:
+    # ---------- 身份与审计 ----------
+    def _token_from_request(self) -> str:
+        header = self.headers.get("Authorization", "")
+        if header.lower().startswith("bearer "):
+            return header[7:].strip()
+        query = parse_qs(urlparse(self.path).query)
+        return (query.get("t") or [""])[0].strip()
+
+    def _principal(self):
+        token = self._token_from_request()
+        if token:
+            return auth.verify(self.settings.secret, token)
+        if not getattr(self.settings, "tokens_enabled", False):
+            return auth.ANONYMOUS           # 本机只读模式：行为与旧版一致
+        raise auth.TokenError("这个地址需要访问令牌")
+
+    def _audit(self, principal, action: str, *, view: str = "", rows=None, status: int = 200):
+        if self.audit is None:
+            return
+        self.audit.write(subject=principal.subject, role=principal.role, action=action,
+                         view=view, rows=rows, ip=self._client_ip(), status=status)
+
+    def _send(self, status: int, data: bytes, content_type: str,
+              extra_headers: dict | None = None) -> None:
+        self._status = status
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in security.SECURITY_HEADERS.items():
+            if name != "X-Content-Type-Options":
+                self.send_header(name, value)
+        for name, value in (extra_headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)
@@ -185,29 +246,115 @@ class Handler(BaseHTTPRequestHandler):
                    "application/json; charset=utf-8")
 
     # ---------- 路由 ----------
+    def _begin(self) -> float:
+        self._status = 200
+        return time.perf_counter()
+
+    def _finish(self, route: str, started: float) -> None:
+        self._route = route
+        METRICS.observe(route, self._status, time.perf_counter() - started)
+
     def do_GET(self) -> None:                      # noqa: N802
-        if not self._same_origin():
-            self.send_error(403)
-            return
+        started = self._begin()
+        route = "other"
+        try:
+            route = self._handle_get()
+        finally:
+            self._finish(route, started)
+
+    def _handle_get(self) -> str:
         path = self.path.split("?", 1)[0]
 
+        # 探针不需要令牌，也不能被同源校验与限流挡住（nginx 每 5 秒就会打一次）
+        if path == "/healthz":
+            self._json(health.healthz(self.started_at))
+            return "health"
+        if path == "/readyz":
+            cache = Path(self.config.get("imageCache", "image_cache"))
+            if not cache.is_absolute():
+                cache = Path(self.config["_base"]) / cache
+            probe = None
+            try:
+                probe = resolve_source(self.config, "live")
+            except Exception:
+                probe = None
+            ok, body = health.readyz(config=self.config, probe_file=probe, cache_dir=cache)
+            self._json(body, 200 if ok else 503)
+            return "ready"
+        if path == "/metrics":
+            self._send(200, METRICS.render().encode("utf-8"),
+                       "text/plain; version=0.0.4; charset=utf-8")
+            return "metrics"
+
+        if self.limiter is not None and not self.limiter.allow(self._client_ip()):
+            self._send(429, json.dumps({"error": "请求太频繁"}, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8", {"Retry-After": "10"})
+            return "other"
+        if not self._same_origin():
+            self.send_error(403)
+            return "other"
+        try:
+            principal = self._principal()
+        except auth.TokenError as exc:
+            self._send(401, json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8", {"WWW-Authenticate": "Bearer"})
+            return "other"
+
         if path in ("/", "/index.html"):
-            return self._send(200, (ROOT / "workbench" / "index.html").read_bytes(),
-                              "text/html; charset=utf-8")
+            self._send(200, (ROOT / "workbench" / "index.html").read_bytes(),
+                       "text/html; charset=utf-8")
+            return "index"
         if path == "/api/config":
-            return self._json(public_config(self.config))
+            views = {k: v for k, v in public_config(self.config)["views"].items()
+                     if principal.allows_view(k)}
+            payload = dict(public_config(self.config))
+            payload["views"] = views
+            self._json(payload)
+            self._audit(principal, "read-config")
+            return "config"
+        if path == "/api/audit":
+            if not principal.can("audit"):
+                self._json({"error": "需要 admin 权限"}, 403)
+                return "audit"
+            limit = min(500, int((parse_qs(urlparse(self.path).query).get("limit") or ["50"])[0]))
+            records = audit_mod.read_recent(self.audit.dir if self.audit else Path("logs"), limit)
+            self._json({"records": records})
+            return "audit"
         match = re.fullmatch(r"/api/(live|orders|stock|catalog)", path)
         if match:
-            return self._view(match.group(1))
+            return self._view(match.group(1), principal)
         match = re.fullmatch(r"/images/([0-9a-f]{64})", path)
         if match:
-            return self._image(match.group(1))
+            self._image(match.group(1))
+            return "image"
         self.send_error(404)
+        return "other"
 
     def do_POST(self) -> None:                     # noqa: N802
+        started = self._begin()
+        try:
+            self._handle_post()
+        finally:
+            self._finish("reveal", started)
+
+    def _handle_post(self) -> None:
         """唯一写操作：在文件管理器里定位源文件（不修改内容）。"""
         if not self._same_origin():
             self.send_error(403)
+            return
+        if self.limiter is not None and not self.limiter.allow(self._client_ip()):
+            self._send(429, json.dumps({"error": "请求太频繁"}, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8", {"Retry-After": "10"})
+            return
+        try:
+            principal = self._principal()
+        except auth.TokenError as exc:
+            self._send(401, json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8"),
+                       "application/json; charset=utf-8", {"WWW-Authenticate": "Bearer"})
+            return
+        # 本机只读模式（无令牌）保留原有行为；发出去的令牌一律按角色校验
+        if not principal.can("reveal") and not principal.anonymous:
+            self._json({"error": "需要 admin 权限"}, 403)
             return
         if (self.headers.get("Content-Type", "").split(";")[0].strip() != "application/json"):
             self.send_error(403)
@@ -224,18 +371,32 @@ class Handler(BaseHTTPRequestHandler):
             if sys.platform == "darwin":
                 subprocess.run(["/usr/bin/open", "-R", str(path)], check=True,
                                timeout=10, capture_output=True)
+            self._audit(principal, "reveal", view=key)
             return self._json({"ok": True, "platform": sys.platform})
         except (OSError, subprocess.SubprocessError) as exc:
             return self._json({"error": str(exc)}, 500)
 
-    def _view(self, key: str) -> None:
+    def _view(self, key: str, principal=None) -> str:
+        principal = principal or auth.ANONYMOUS
+        if not principal.allows_view(key):
+            self._json({"error": f"这个令牌没有 {key} 视图的权限"}, 403)
+            self._audit(principal, "denied", view=key, status=403)
+            return "view"
         try:
             reader = getattr(self, "read_view", read_source)
-            return self._json(reader(self.config, key))
+            payload = reader(self.config, key)
+            rows = len(payload.get("rows") or []) if isinstance(payload, dict) else None
+            self._json(payload)
+            self._audit(principal, "read-view", view=key, rows=rows)
+            return "view"
         except FileNotFoundError:
-            return self._json({"error": "源文件缺失，请在文件生成完成后刷新"}, 404)
+            self._json({"error": "源文件缺失，请在文件生成完成后刷新"}, 404)
+            self._audit(principal, "read-view", view=key, status=404)
+            return "view"
         except Exception as exc:                    # 读取失败要给出可操作的信息
-            return self._json({"error": f"读取失败：{type(exc).__name__}：{exc}"}, 500)
+            self._json({"error": f"读取失败：{type(exc).__name__}：{exc}"}, 500)
+            self._audit(principal, "read-view", view=key, status=500)
+            return "view"
 
     def _image(self, digest: str) -> None:
         cache = Path(self.config.get("imageCache", "image_cache"))
@@ -283,13 +444,25 @@ def main(argv=None) -> int:
         reader = read_source_sql
         print("数据源：SQLite（sql/workbench.db）")
 
+    try:
+        runtime = settings_mod.load(config)
+    except settings_mod.SettingsError as exc:
+        print(f"✗ 运行配置有问题：{exc}", file=sys.stderr)
+        return 1
+    dirs = settings_mod.ensure_dirs(runtime, ROOT)
+    audit_log = audit_mod.AuditLog(dirs["audit"], retain_days=runtime.audit_retain_days)
+    limiter = security.RateLimiter(capacity=runtime.rate_limit)
+
     handler = type("BoundHandler", (Handler,),
-                   {"config": config, "verbose": args.verbose, "read_view": staticmethod(reader)})
+                   {"config": config, "verbose": args.verbose, "read_view": staticmethod(reader),
+                    "settings": runtime, "audit": audit_log, "limiter": limiter,
+                    "started_at": time.time()})
     port = args.port or int(config.get("port", 8765))
     server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     print(f"运营数据工作台：http://127.0.0.1:{server.server_port}/")
     print(f"配置：{config_path}")
-    print("只读服务 · 仅本机可访问 · 按 Ctrl+C 停止")
+    print("运行：" + settings_mod.summary(runtime))
+    print("只读服务 · 按 Ctrl+C 停止")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

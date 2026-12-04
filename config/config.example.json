@@ -536,5 +536,9 @@
         "inferred": "绿"
       }
     ]
-  }
+  },
+  "auditDir": "logs",
+  "auditRetainDays": 90,
+  "rateLimit": 120,
+  "trustProxy": false
 }
