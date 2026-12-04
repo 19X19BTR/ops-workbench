@@ -28,7 +28,16 @@ jobs:
         run: ruff check --select E9,F63,F7,F82,B --line-length 110 .
       - name: 测试与覆盖率
         run: |
-          coverage run -m pytest -q
+          set +e
+          coverage run -m pytest -q > /tmp/pytest.log 2>&1
+          code=$?
+          tail -80 /tmp/pytest.log
+          if [ $code -ne 0 ]; then
+            # 把失败点打成 GitHub 注解，失败原因在 Checks 页面直接可见，不必进日志
+            grep -E "^(FAILED|ERROR)|AssertionError|Error:" /tmp/pytest.log | head -30 | \
+              while IFS= read -r line; do echo "::error::$line"; done
+            exit $code
+          fi
           coverage report --fail-under=60 --omit="demo/*,tests/*"
       - name: 部署配置语法检查
         run: |
