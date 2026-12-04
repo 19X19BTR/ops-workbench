@@ -68,7 +68,7 @@ def write_live() -> None:
                   "点击成交转化率（人数）", "看播成交转化率（人数）", "人均观看时长",
                   "直播间成交订单数", "内部备注"])
     start = datetime(2026, 1, 1, 19, 0)
-    for sid, name, begin, minutes, pv, uv, fans in SESSIONS:
+    for sid, name, begin, minutes, pv, _uv, _fans in SESSIONS:
         spend = round(random.uniform(800, 2000), 2)
         gmv = round(spend * random.uniform(2.2, 3.4), 2)
         orders = random.randint(40, 90)
@@ -157,7 +157,7 @@ def write_images() -> None:
     CACHE.mkdir(exist_ok=True)
     colors = [("紫水晶", (120, 90, 190)), ("蓝托帕", (70, 130, 200)), ("珍珠", (230, 225, 215))]
     urls = [f"https://example.com/p/{i}.png" for i in (1, 2, 3)]
-    for url, (label, color) in zip(urls, colors):
+    for url, (label, color) in zip(urls, colors, strict=True):
         image = Image.new("RGB", (320, 320), color)
         draw = ImageDraw.Draw(image)
         draw.rectangle([16, 16, 304, 304], outline=(255, 255, 255), width=4)
