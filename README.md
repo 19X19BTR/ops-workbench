@@ -32,6 +32,12 @@
 | **图片内容寻址** | 图片按 URL 的 SHA-256 存成 `.img`，天然去重；缺图明确标 `missing`/`unavailable`，**不拿相似商品凑图** |
 | **分类分级兜底** | 顺序是：源表已有值 → 名称明示词 → 商业别名 → 材料常见色范围 → 未分类。每一级都能说出依据，且从不声称"鉴定" |
 
+## 依赖
+
+```bash
+pip install -r requirements.txt   # openpyxl、Pillow（Excel 数据源必需）；pandas（仅 SQL 数据层需要）
+```
+
 ## 5 分钟上手
 
 需要：Python 3.9+（macOS / Windows / Linux 都行），**不需要数据库、不需要 Node、不需要联网**。

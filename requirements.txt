@@ -1,2 +1,4 @@
 openpyxl>=3.1
 Pillow>=10.0
+# SQL 数据层（可选）：sql/etl_to_sqlite.py 与 sql/build_views.py 需要；只用 Excel 数据源时可不装
+pandas>=2.0
