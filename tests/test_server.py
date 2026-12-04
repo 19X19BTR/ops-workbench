@@ -74,6 +74,25 @@ class TestReadSource(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.config = server.load_config(ROOT / "config" / "config.example.json")
+        cls._ensure_image_cache()
+
+    @staticmethod
+    def _ensure_image_cache():
+        """缓存目录不入库（image_cache/ 在 .gitignore 里），CI 上是空的。
+
+        这里按服务端同一套规则补一张示例图进去，让「图片三态」这类测试
+        在任何干净环境都能跑，而不是依赖开发者本机残留的二进制文件。
+        """
+        import hashlib
+        from PIL import Image
+
+        cache = Path(TestReadSource.config["_base"]) / "image_cache"
+        cache.mkdir(parents=True, exist_ok=True)
+        if any(cache.glob("*.img")):
+            return
+        url = "https://example.com/p/1.png"
+        digest = hashlib.sha256(url.encode("utf-8")).hexdigest()
+        Image.new("RGB", (32, 32), (120, 90, 190)).save(cache / f"{digest}.img", format="PNG")
 
     def test_只返回白名单字段(self):
         data = server.read_source(self.config, "catalog")
