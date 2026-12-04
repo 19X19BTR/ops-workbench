@@ -457,9 +457,10 @@ def main(argv=None) -> int:
                    {"config": config, "verbose": args.verbose, "read_view": staticmethod(reader),
                     "settings": runtime, "audit": audit_log, "limiter": limiter,
                     "started_at": time.time()})
-    port = args.port or int(config.get("port", 8765))
-    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
-    print(f"运营数据工作台：http://127.0.0.1:{server.server_port}/")
+    port = args.port or int(getattr(runtime, "port", None) or config.get("port", 8765))
+    bind_host = getattr(runtime, "host", "127.0.0.1")
+    server = ThreadingHTTPServer((bind_host, port), handler)
+    print(f"运营数据工作台：http://{bind_host}:{server.server_port}/")
     print(f"配置：{config_path}")
     print("运行：" + settings_mod.summary(runtime))
     print("只读服务 · 按 Ctrl+C 停止")
